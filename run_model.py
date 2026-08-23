@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import time
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -9,16 +10,22 @@ from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
+# os.environ["HF_HOME"] = "../hf_home"
+
 class VeSVDataset(Dataset):
-    def __init__(self, split_txt_path, images_dir, annotations_dict, vocab, limit_size=0):
+    def __init__(self, split_txt_path, images_dir, annotations_dict, vocab, min_limit_size=-1, max_limit_size=-1):
         self.images_dir = Path(images_dir)
         self.tasks = ["make", "model", "type"]
         
         with open(split_txt_path, 'r') as f:
             self.image_ids = [line.strip() for line in f if line.strip()]
 
-        if limit_size > 0:
-            self.image_ids = self.image_ids[:limit_size]
+        if min_limit_size != -1 and max_limit_size != -1:
+            self.image_ids = self.image_ids[min_limit_size:max_limit_size]
+        elif min_limit_size != -1:
+            self.image_ids = self.image_ids[min_limit_size:]
+        elif max_limit_size != -1:
+            self.image_ids = self.image_ids[:max_limit_size]
             
         self.samples = []
         for img_id in self.image_ids:
@@ -142,7 +149,11 @@ def main():
     parser.add_argument("--output_dir", type=str, default="./results", help="Directory to save npz results")
     parser.add_argument("--batch_size", type=int, default=2, help="Batch size (keep low for high-res vehicle images)")
     parser.add_argument("--device", type=str, default="cuda:0", help="Device to run the model")
-    parser.add_argument("--limit_size", type=int, default=0, help="Limit maximum size (> 0) of fold to run")
+    parser.add_argument("--min_limit_size", type=int, default=-1, help="Limit starting point of fold to run")
+    parser.add_argument("--max_limit_size", type=int, default=-1, help="Limit ending point of fold to run")
+    parser.add_argument("--splits", type=str, default="val", help="splits to run inside each fold")
+    parser.add_argument("--resume_batch", type=int, default=-1, help="Batch to resume from")
+    parser.add_argument("--batch_save_step", type=int, default=10, help="Save run every BATCH_SAVE_STEP batches")
     args = parser.parse_args()
 
     print(f"--- Running Vehicle Evaluation for Fold {args.fold} ---")
@@ -185,6 +196,8 @@ def main():
                 print(f"Skipped fold {fold} as the results file already exists.")
                 continue
 
+            start_time = time.time()
+
             for split_type in split_types:
                 split_txt = splits_path / f"{split_type}.txt"
                 if not split_txt.exists():
@@ -205,7 +218,17 @@ def main():
                 task_data = {task: {"preds": [], "gts": [], "ids": []} for task in tasks_to_eval}
 
                 with torch.inference_mode():
-                    for batch_inputs, ground_truths, image_ids, batch_tasks in tqdm(dataloader, desc=f"Fold {fold} [{split_type}]"):
+                    for batch_idx, (batch_inputs, ground_truths, image_ids, batch_tasks) in tqdm(enumerate(dataloader), total=len(dataloader), desc=f"Fold {fold} [{split_type}]"):
+                        if batch_idx < args.resume_batch:
+                            # print(f"Skipped Batch {batch_idx} as the results file already exists.")
+                            continue
+                        if batch_idx % args.batch_save_step == 0:
+                            batch_results = {}
+                            for task in tasks_to_eval:
+                                batch_results[f"{split_type}_{task}_preds"] = np.array(task_data[task]["preds"], dtype=object)
+                                batch_results[f"{split_type}_{task}_gts"] = np.array(task_data[task]["gts"], dtype=object)
+                                batch_results[f"{split_type}_{task}_ids"] = np.array(task_data[task]["ids"], dtype=object)
+                            np.savez_compressed(Path(args.output_dir) / f"{args.model}" / f"batch_{batch_idx}_fold_{fold}_results.npz", **batch_results)
                         batch_inputs = {k: v.to(model.device) for k, v in batch_inputs.items()}
 
                         generated_ids = model.generate(
@@ -232,15 +255,16 @@ def main():
                         del batch_inputs
                         del generated_ids
                         del generated_ids_trimmed
-                        torch.cuda.empty_cache()
+                        # torch.cuda.empty_cache()
 
                 for task in tasks_to_eval:
                     fold_results[f"{split_type}_{task}_preds"] = np.array(task_data[task]["preds"], dtype=object)
                     fold_results[f"{split_type}_{task}_gts"] = np.array(task_data[task]["gts"], dtype=object)
                     fold_results[f"{split_type}_{task}_ids"] = np.array(task_data[task]["ids"], dtype=object)
 
+            end_time = time.time()
             np.savez_compressed(output_path, **fold_results)
-            print(f"\nSuccessfully saved vehicle classification results for Fold {fold} to {output_path}")
+            print(f"\nSuccessfully saved vehicle classification results for Fold {fold} to {output_path}, ran for {end_time - start_time} seconds")
 
 if __name__ == "__main__":
     main()
