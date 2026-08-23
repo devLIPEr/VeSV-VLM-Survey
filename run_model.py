@@ -4,13 +4,14 @@ import os
 import time
 from pathlib import Path
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 import torch
 from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
 # os.environ["HF_HOME"] = "../hf_home"
+# os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 class VeSVDataset(Dataset):
     def __init__(self, split_txt_path, images_dir, annotations_dict, vocab, min_limit_size=-1, max_limit_size=-1):
@@ -75,6 +76,7 @@ class VeSVDataset(Dataset):
                     break
 
         image = Image.open(img_path).convert("RGB")
+        image = ImageOps.contain(image, (960, 960))
         
         return {
             "image": image,
@@ -205,7 +207,7 @@ def main():
                     continue
 
                 print(f"\nProcessing split: {split_type}")
-                dataset = VeSVDataset(split_txt, args.images_dir, annotations_dict, vocabulary, args.limit_size)
+                dataset = VeSVDataset(split_txt, args.images_dir, annotations_dict, vocabulary, args.min_limit_size, args.max_limit_size)
                 
                 dataloader = DataLoader(
                     dataset,
